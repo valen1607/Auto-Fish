@@ -42,7 +42,7 @@ DEFAULTS = {
     "use_cast": True,
     "cast_key": "n",
     "reel_key": "space",
-    "threshold": 0.8,
+    "threshold": 0.7,
     "timeout": 30,
     "react_min": 0.2,
     "react_max": 0.6,
@@ -59,6 +59,21 @@ ACCENT = "#22c1c3"
 BG_CARD = "#1b1f27"
 
 pydirectinput.PAUSE = 0.0
+
+
+def tap(key, hold=0.09):
+    """กดปุ่มแล้วค้างสั้นๆ (เกมส่วนใหญ่ไม่รับการกดที่เร็วเกินไป)"""
+    pydirectinput.keyDown(key)
+    time.sleep(hold + random.uniform(0, 0.04))
+    pydirectinput.keyUp(key)
+
+
+def match_score(gray, tpl, tpl_bin):
+    """คะแนนความเหมือน 0-1  ลองทั้งภาพเทาปกติ และภาพขาวดำ (ทนพื้นหลังโปร่งใสที่เปลี่ยนไป)"""
+    s1 = float(np.nan_to_num(cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED).max()))
+    _, g_bin = cv2.threshold(gray, 170, 255, cv2.THRESH_BINARY)
+    s2 = float(np.nan_to_num(cv2.matchTemplate(g_bin, tpl_bin, cv2.TM_CCOEFF_NORMED).max()))
+    return max(s1, s2)
 
 
 # ---------------------------------------------------------------- capture
@@ -692,6 +707,7 @@ class App(ctk.CTk):
             self.log("⚠ อ่าน bite.png ไม่ได้")
             self.after(0, self.stop)
             return
+        _, tpl_bin = cv2.threshold(tpl, 170, 255, cv2.THRESH_BINARY)
         try:
             grab = Grabber(cfg["backend"], gray=False)
         except Exception as ex:
@@ -707,28 +723,35 @@ class App(ctk.CTk):
         try:
             while not self.stop_event.is_set():
                 if cfg["use_cast"] and cfg["cast_key"]:
-                    pydirectinput.press(cfg["cast_key"])
+                    tap(cfg["cast_key"])
                     self.log("เหวี่ยงเบ็ด")
 
                 t0 = time.time()
                 hit = False
+                best = 0.0
+                last_log = t0
                 while time.time() - t0 < cfg["timeout"] and not self.stop_event.is_set():
                     frame = grab.grab()
                     if frame is not None:
                         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
                         if gray.shape[0] >= tpl.shape[0] and gray.shape[1] >= tpl.shape[1]:
-                            res = cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED)
-                            if res.max() >= cfg["threshold"]:
+                            sc = match_score(gray, tpl, tpl_bin)
+                            best = max(best, sc)
+                            if sc >= cfg["threshold"]:
                                 hit = True
                                 break
-                    time.sleep(0.05)
+                    if time.time() - last_log > 3:
+                        last_log = time.time()
+                        self.log(f"   รอปลากิน... คะแนนสูงสุดตอนนี้ {best:.2f} (ต้อง ≥ {cfg['threshold']:.2f})")
+                        best = 0.0
+                    time.sleep(0.03)
 
                 if self.stop_event.is_set():
                     break
                 if hit:
                     if not self.sleep(random.uniform(cfg["react_min"], cfg["react_max"])):
                         break
-                    pydirectinput.press(cfg["reel_key"])
+                    tap(cfg["reel_key"])
                     self.log(f"✅ ปลากินเบ็ด  กด {cfg['reel_key']}")
                     if self.play_minigame(grab, cfg):
                         self.catches += 1
