@@ -5,7 +5,6 @@ Fishing Bot GUI  (อ่านภาพหน้าจอ -> กด Spacebar -> 
 
 ปุ่มลัด:  F8 = แคปหน้าจอ   F9 = เริ่ม/หยุด   F10 = หยุดฉุกเฉิน
 """
-import ctypes
 import json
 import os
 import random
@@ -13,7 +12,6 @@ import sys
 import threading
 import time
 import tkinter as tk
-from collections import deque
 from datetime import datetime
 
 import customtkinter as ctk
@@ -44,7 +42,7 @@ DEFAULTS = {
     "use_cast": True,
     "cast_key": "n",
     "reel_key": "space",
-    "threshold": 0.7,
+    "threshold": 0.8,
     "timeout": 30,
     "react_min": 0.2,
     "react_max": 0.6,
@@ -54,7 +52,6 @@ DEFAULTS = {
     "bar_region": None,      # [x, y, w, h] ของแถบแนวตั้ง (พิกัดบนหน้าจอหลัก)
     "hold_dir": "up",        # up = กดค้างแล้วกรอบเขียวขึ้น / down = กดค้างแล้วกรอบลง
     "kd": 0.15,              # ตัวช่วยเบรก (ยิ่งมากยิ่งเบรกเร็ว)
-    "lead": 0.10,            # เล็งล่วงหน้าตามความเร็วปลา (วินาที) ยิ่งมากยิ่งไล่ปลาทัน/อาจเกินเป้า
     "game_timeout": 60,
 }
 
@@ -62,46 +59,6 @@ ACCENT = "#22c1c3"
 BG_CARD = "#1b1f27"
 
 pydirectinput.PAUSE = 0.0
-
-
-def timer_resolution(on):
-    """ปรับความละเอียดนาฬิกา Windows เป็น 1ms  (ไม่งั้น sleep สั้นๆ จะหน่วงถึง ~15ms)"""
-    try:
-        if on:
-            ctypes.windll.winmm.timeBeginPeriod(1)
-        else:
-            ctypes.windll.winmm.timeEndPeriod(1)
-    except Exception:
-        pass
-
-
-def velocity(hist, span=0.045):
-    """ความเร็ว (px/วินาที) จากประวัติ (เวลา, ตำแหน่ง) ใช้ช่วงอย่างน้อย span วินาทีเพื่อลดสัญญาณสะเทือน"""
-    if len(hist) < 2:
-        return 0.0
-    t1, y1 = hist[-1]
-    ref = hist[0]
-    for item in reversed(hist):
-        if t1 - item[0] >= span:
-            ref = item
-            break
-    dt = t1 - ref[0]
-    return (y1 - ref[1]) / dt if dt > 0.015 else 0.0
-
-
-def tap(key, hold=0.09):
-    """กดปุ่มแล้วค้างสั้นๆ (เกมส่วนใหญ่ไม่รับการกดที่เร็วเกินไป)"""
-    pydirectinput.keyDown(key)
-    time.sleep(hold + random.uniform(0, 0.04))
-    pydirectinput.keyUp(key)
-
-
-def match_score(gray, tpl, tpl_bin):
-    """คะแนนความเหมือน 0-1  ลองทั้งภาพเทาปกติ และภาพขาวดำ (ทนพื้นหลังโปร่งใสที่เปลี่ยนไป)"""
-    s1 = float(np.nan_to_num(cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED).max()))
-    _, g_bin = cv2.threshold(gray, 170, 255, cv2.THRESH_BINARY)
-    s2 = float(np.nan_to_num(cv2.matchTemplate(g_bin, tpl_bin, cv2.TM_CCOEFF_NORMED).max()))
-    return max(s1, s2)
 
 
 # ---------------------------------------------------------------- capture
@@ -113,7 +70,7 @@ class Grabber:
         self.backend = backend
         if backend == "dxcam" and dxcam is not None:
             self.cam = dxcam.create(output_color="GRAY" if gray else "BGR")
-            self.cam.start(target_fps=240)
+            self.cam.start(target_fps=60)
             self.sct = None
         else:
             self.backend = "mss"
@@ -173,64 +130,41 @@ def _longest_run(mask1d, min_len):
 def detect_bar(bgr):
     """
     หาตำแหน่งในแถบมินิเกม (ภาพ BGR ที่ครอปมาเฉพาะแถบ)
-    คืน (box_top, box_bottom, fish_y, is_green)
-      fish_y   เป็น None ได้ถ้าไม่เจอปลา
-      is_green True = กรอบเขียว (ครอบปลาอยู่)  False = กรอบฟ้า/น้ำเงิน (ยังไม่โดนปลา)
-    คืน None ถ้าไม่เจอกรอบ
-
-    สีในเกม (OpenCV HSV):
-      กรอบฟ้า  h~101 s~155 v~69   กรอบเขียว h~76 s~139 v~77   (สีเข้ม v ต่ำ)
-      ปลา: ขาว (s ต่ำ v สูง) ตอนอยู่นอกกรอบ / เขียวสว่าง ตอนอยู่ในกรอบ
-      แถบ progress ด้านขวา: ฟ้าสว่าง v>160  (ต้องไม่เอามาปน)
+    คืน (box_top, box_bottom, fish_y)  fish_y เป็น None ได้ถ้าไม่เจอปลา
+    คืน None ถ้าไม่เจอกรอบเขียว
     """
     if bgr is None or bgr.ndim != 3 or bgr.shape[0] < 20:
         return None
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
-    H, W = h.shape
+    # OpenCV hue: เขียว ~40-95, ฟ้า/น้ำเงิน ~95-130
+    green = (h >= 40) & (h <= 95) & (s >= 70) & (v >= 40)
+    bright = green & (v >= 165)          # ไอคอนปลา (เขียวสว่าง)
+    # กรอบ: เขียวตอนครอบปลา / ฟ้าตอนไม่โดนปลา
+    frame = (h >= 40) & (h <= 130) & (s >= 70) & (v >= 60) & ~bright
+    W = bgr.shape[1]
 
-    # --- กรอบ: สีเขียว/ฟ้าแบบเข้ม (ไม่รวมแถบ progress ที่สว่างจ้า และไม่รวมพื้นหลังน้ำเงินเข้มมาก)
-    F = (h >= 60) & (h <= 115) & (s >= 100) & (v >= 45) & (v <= 150)
-    cnt = F.sum(axis=1)
-    mx = int(cnt.max())
-    if mx < 8:
-        return None
-    rows = (cnt >= 0.5 * mx).astype(np.uint8).reshape(-1, 1)
-    rows = cv2.morphologyEx(rows, cv2.MORPH_CLOSE, np.ones((15, 1), np.uint8))
-    run = _longest_run(rows.reshape(-1), 10)
+    # กรอบ = แถวที่มีสีเขียวหรือฟ้ากว้างพอ  (แถบ progress ด้านขวาแคบเกินไปจึงไม่ติด
+    # ปิดช่องว่างตรงที่ไอคอนปลาบังอยู่)
+    rows = (frame.sum(axis=1) >= 0.35 * W).astype(np.uint8).reshape(-1, 1)
+    rows = cv2.morphologyEx(rows, cv2.MORPH_CLOSE, np.ones((25, 1), np.uint8))
+    run = _longest_run(rows.reshape(-1), 15)
     if run is None:
         return None
     top, bot = run
 
-    # --- สีกรอบ: เขียว (h<90) หรือ ฟ้า
-    hs = h[top:bot + 1][F[top:bot + 1]]
-    is_green = bool(np.median(hs) < 90) if hs.size else True
-
-    # --- ช่วงคอลัมน์ของตัวหลอด (ตัดแถบ progress ข้างๆ ทิ้ง)
-    colmask = F[top:bot + 1].sum(axis=0) >= 0.5 * (bot - top + 1)
-    cr = _longest_run(colmask, 4)
-    xl, xr = cr if cr is not None else (0, W - 1)
-    xl, xr = max(0, xl - 2), min(W - 1, xr + 2)
-    bw = xr - xl + 1
-
-    # --- ปลา: ขาว (นอกกรอบ) หรือเขียวสว่าง (ในกรอบ) เฉพาะในหลอด
-    white = (s < 70) & (v > 190)
-    greenb = (h >= 50) & (h <= 92) & (s >= 100) & (v >= 170)
-    m = (white | greenb)
-    m[:, :xl] = False
-    m[:, xr + 1:] = False
-    m[m.sum(axis=1) > 0.7 * bw] = False          # ตัดเส้นขอบกรอบที่สว่างยาวเต็มความกว้าง
-    m = cv2.morphologyEx(m.astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
-    n, _, stats, cents = cv2.connectedComponentsWithStats(m)
-    fish, best = None, 20
+    # ปลา = ก้อนสีเขียวสว่างที่ใหญ่สุด (เปิดภาพเพื่อตัดเส้นขอบกรอบบางๆ ทิ้ง)
+    b = bright.astype(np.uint8) * 255
+    b = cv2.morphologyEx(b, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, _, stats, cents = cv2.connectedComponentsWithStats(b)
+    fish = None
+    best_area = 12
     for i in range(1, n):
         area = stats[i, cv2.CC_STAT_AREA]
-        if stats[i, cv2.CC_STAT_WIDTH] > 0.8 * bw:
-            continue
-        if area >= best:
-            best = area
+        if area >= best_area:
+            best_area = area
             fish = float(cents[i][1])
-    return top, bot, fish, is_green
+    return top, bot, fish
 
 
 # ---------------------------------------------------------------- crop window
@@ -312,8 +246,8 @@ class App(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         self.title("Fishing Bot")
-        self.geometry("760x830")
-        self.minsize(720, 790)
+        self.geometry("760x780")
+        self.minsize(720, 740)
         self.configure(fg_color="#11141a")
 
         self.cfg = dict(DEFAULTS)
@@ -455,14 +389,6 @@ class App(ctk.CTk):
         self.game_timeout = ctk.CTkEntry(r3, width=60, justify="center")
         self.game_timeout.insert(0, str(self.cfg["game_timeout"]))
         self.game_timeout.pack(side="left")
-        r4 = ctk.CTkFrame(c4, fg_color="transparent")
-        r4.pack(fill="x", padx=16, pady=(0, 12))
-        ctk.CTkLabel(r4, text="เล็งล่วงหน้า (วิ)").pack(side="left")
-        self.lead = ctk.CTkEntry(r4, width=60, justify="center")
-        self.lead.insert(0, str(self.cfg["lead"]))
-        self.lead.pack(side="left", padx=8)
-        ctk.CTkLabel(r4, text="ปลาไวแล้วตามไม่ทัน → เพิ่มค่า (0.1-0.25)  |  กรอบแกว่งเกินปลา → ลดค่า",
-                     text_color="#8a93a5").pack(side="left", padx=6)
 
         # log
         self.logbox = ctk.CTkTextbox(self, height=110, fg_color=BG_CARD, corner_radius=14,
@@ -539,7 +465,6 @@ class App(ctk.CTk):
                 "bar_region": self.cfg.get("bar_region"),
                 "hold_dir": "up" if self.hold_dir.get() == "ขึ้น" else "down",
                 "kd": float(self.kd.get()),
-                "lead": float(self.lead.get()),
                 "game_timeout": float(self.game_timeout.get()),
             }
         except ValueError:
@@ -631,12 +556,12 @@ class App(ctk.CTk):
         if d is None:
             self.log("🧪 ไม่เจอกรอบเขียวในภาพ (ครอปให้ชิดแถบมากขึ้น หรือแคปตอนแถบขึ้นอยู่)")
         else:
-            top, bot, fish, is_green = d
+            top, bot, fish = d
             cv2.rectangle(vis, (0, top), (w - 1, bot), (0, 0, 255), 1)
             if fish is not None:
                 cv2.line(vis, (0, int(fish)), (w - 1, int(fish)), (255, 0, 255), 1)
             fs = f"{fish:.0f}" if fish is not None else "ไม่เจอ"
-            self.log(f"🧪 กรอบ {top}-{bot} ({'เขียว' if is_green else 'ฟ้า'})  ปลา y={fs}  → ดูรูป debug_bar.png")
+            self.log(f"🧪 กรอบ {top}-{bot}  ปลา y={fs}  → ดูรูป debug_bar.png")
         vis = cv2.resize(vis, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
         cv2.imwrite(DEBUG_FILE, vis)
 
@@ -681,25 +606,19 @@ class App(ctk.CTk):
 
     # ---------------- minigame
     def play_minigame(self, grab, cfg):
-        """คุมแถบมินิเกมแบบ realtime: กดค้าง/ปล่อย Spacebar ให้กรอบ (ฟ้า→เขียว) ครอบปลา
-        - ประเมินความเร็วปลาแล้วเล็งล่วงหน้า (lead)  - ประเมินความเร็วกรอบแล้วเบรก (kd)
-        คืน True ถ้าเล่นจนจบ"""
+        """คุมแถบมินิเกม: กดค้าง/ปล่อย Spacebar ให้กรอบเขียวครอบปลา  คืน True ถ้าเล่นจนจบ"""
         region = cfg["bar_region"]
         key = cfg["reel_key"]
         up = cfg["hold_dir"] == "up"
         kd = cfg["kd"]
-        lead = cfg.get("lead", 0.10)
-        pc = time.perf_counter
         held = False
         seen = False
         lost_since = None
-        fish_hist = deque(maxlen=16)
-        bar_hist = deque(maxlen=16)
+        prev_err = None
+        prev_t = None
         last_fish = None
-        last_fish_t = 0.0
-        t0 = pc()
-        last_log = 0.0
-        H = region[3]
+        t0 = time.time()
+        last_log = 0
 
         def set_hold(want):
             nonlocal held
@@ -710,18 +629,17 @@ class App(ctk.CTk):
                 pydirectinput.keyUp(key)
                 held = False
 
-        timer_resolution(True)
         try:
             while not self.stop_event.is_set():
-                if pc() - t0 > cfg["game_timeout"]:
+                now = time.time()
+                if now - t0 > cfg["game_timeout"]:
                     self.log("⏱ มินิเกมนานเกินกำหนด")
                     return seen
                 frame = grab.grab(region)
-                now = pc()
                 d = detect_bar(frame)
                 if d is None:
                     set_hold(False)
-                    bar_hist.clear()
+                    prev_err = None
                     if not seen:
                         if now - t0 > 5:
                             self.log("⚠ ไม่เจอแถบมินิเกม (เช็กการครอปแถบ/กดทดสอบตรวจจับ)")
@@ -730,47 +648,36 @@ class App(ctk.CTk):
                         lost_since = lost_since or now
                         if now - lost_since > 1.2:
                             return True
-                    time.sleep(0.002)
+                    time.sleep(0.01)
                     continue
 
                 if not seen:
                     self.log("🎮 เริ่มมินิเกม")
                 seen = True
                 lost_since = None
-                top, bot, fish, is_green = d
-
-                fish_v = velocity(fish_hist)
-                if fish is not None:
-                    fish_hist.append((now, fish))
-                    fish_v = velocity(fish_hist)
-                    last_fish, last_fish_t = fish, now
-                elif last_fish is not None:
-                    # ปลาหาย/ถูกบัง: เดาตำแหน่งต่อจากความเร็วล่าสุด (ไม่เกิน 0.25 วิ)
-                    dt = min(now - last_fish_t, 0.25)
-                    fish = min(max(last_fish + fish_v * dt, 0.0), H - 1.0)
-                else:
-                    time.sleep(0.002)
+                top, bot, fish = d
+                if fish is None:
+                    fish = last_fish
+                if fish is None:
+                    time.sleep(0.01)
                     continue
+                last_fish = fish
 
                 center = (top + bot) / 2.0
-                bar_hist.append((now, center))
-                bar_v = velocity(bar_hist)
-
-                # เล็งล่วงหน้า: ปลากำลังลอยไปทางไหนก็ไปรอทางนั้น (กรอบฟ้า = ไล่ปลาแรงขึ้น)
-                boost = 1.0 if is_green else 1.6
-                target = fish + fish_v * lead * boost
-                # ตำแหน่งกรอบที่จะเป็นในอีกนิด (ชดเชยดีเลย์ + เบรกไม่ให้เลย)
-                predicted = center + bar_v * kd
-                u = predicted - target          # บวก = กรอบต่ำกว่าเป้า (ภาพ y ลง = ค่ามาก)
-                set_hold((u > 0) if up else (u < 0))
+                err = center - fish          # บวก = กรอบอยู่ต่ำกว่าปลา
+                derr = 0.0
+                if prev_err is not None and now > prev_t:
+                    derr = (err - prev_err) / (now - prev_t)
+                prev_err, prev_t = err, now
+                u = err + kd * derr
+                want = (u > 0) if up else (u < 0)
+                set_hold(want)
 
                 if now - last_log > 2:
                     last_log = now
-                    self.log(f"   กรอบ{'เขียว' if is_green else 'ฟ้า'} {top}-{bot}  ปลา {fish:.0f} "
-                             f"(v={fish_v:+.0f})  {'กด' if held else 'ปล่อย'}")
-                time.sleep(0.001)
+                    self.log(f"   กรอบ {top}-{bot}  ปลา {fish:.0f}  {'กด' if held else 'ปล่อย'}")
+                time.sleep(0.005)
         finally:
-            timer_resolution(False)
             try:
                 pydirectinput.keyUp(key)
             except Exception:
@@ -785,7 +692,6 @@ class App(ctk.CTk):
             self.log("⚠ อ่าน bite.png ไม่ได้")
             self.after(0, self.stop)
             return
-        _, tpl_bin = cv2.threshold(tpl, 170, 255, cv2.THRESH_BINARY)
         try:
             grab = Grabber(cfg["backend"], gray=False)
         except Exception as ex:
@@ -801,35 +707,28 @@ class App(ctk.CTk):
         try:
             while not self.stop_event.is_set():
                 if cfg["use_cast"] and cfg["cast_key"]:
-                    tap(cfg["cast_key"])
+                    pydirectinput.press(cfg["cast_key"])
                     self.log("เหวี่ยงเบ็ด")
 
                 t0 = time.time()
                 hit = False
-                best = 0.0
-                last_log = t0
                 while time.time() - t0 < cfg["timeout"] and not self.stop_event.is_set():
                     frame = grab.grab()
                     if frame is not None:
                         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
                         if gray.shape[0] >= tpl.shape[0] and gray.shape[1] >= tpl.shape[1]:
-                            sc = match_score(gray, tpl, tpl_bin)
-                            best = max(best, sc)
-                            if sc >= cfg["threshold"]:
+                            res = cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED)
+                            if res.max() >= cfg["threshold"]:
                                 hit = True
                                 break
-                    if time.time() - last_log > 3:
-                        last_log = time.time()
-                        self.log(f"   รอปลากิน... คะแนนสูงสุดตอนนี้ {best:.2f} (ต้อง ≥ {cfg['threshold']:.2f})")
-                        best = 0.0
-                    time.sleep(0.03)
+                    time.sleep(0.05)
 
                 if self.stop_event.is_set():
                     break
                 if hit:
                     if not self.sleep(random.uniform(cfg["react_min"], cfg["react_max"])):
                         break
-                    tap(cfg["reel_key"])
+                    pydirectinput.press(cfg["reel_key"])
                     self.log(f"✅ ปลากินเบ็ด  กด {cfg['reel_key']}")
                     if self.play_minigame(grab, cfg):
                         self.catches += 1
