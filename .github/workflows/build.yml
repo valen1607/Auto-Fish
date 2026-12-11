@@ -3,6 +3,10 @@ name: Build fishbot.exe
 on:
   workflow_dispatch:
   push:
+    branches: [main, master]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -15,7 +19,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install pyinstaller customtkinter mss opencv-python numpy pydirectinput keyboard pillow dxcam
+        run: pip install -r requirements.txt pyinstaller
 
       - name: Build exe
         run: pyinstaller --noconfirm --onefile --windowed --uac-admin --name fishbot --collect-all customtkinter --collect-all dxcam fishbot_gui.py
@@ -24,3 +28,11 @@ jobs:
         with:
           name: fishbot-exe
           path: dist/fishbot.exe
+
+      - name: Publish release (download ได้โดยไม่ต้องล็อกอิน)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Fishbot build ${{ github.run_number }}
+          files: dist/fishbot.exe
+          make_latest: true
