@@ -1,0 +1,26 @@
+name: Build fishbot.exe
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install pyinstaller customtkinter mss opencv-python numpy pydirectinput keyboard pillow dxcam
+
+      - name: Build exe
+        run: pyinstaller --noconfirm --onefile --windowed --uac-admin --name fishbot --collect-all customtkinter --collect-all dxcam fishbot_gui.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fishbot-exe
+          path: dist/fishbot.exe
