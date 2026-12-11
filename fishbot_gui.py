@@ -137,13 +137,16 @@ def detect_bar(bgr):
         return None
     hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
+    # OpenCV hue: เขียว ~40-95, ฟ้า/น้ำเงิน ~95-130
     green = (h >= 40) & (h <= 95) & (s >= 70) & (v >= 40)
-    bright = green & (v >= 165)
-    dark = green & (v < 165)
+    bright = green & (v >= 165)          # ไอคอนปลา (เขียวสว่าง)
+    # กรอบ: เขียวตอนครอบปลา / ฟ้าตอนไม่โดนปลา
+    frame = (h >= 40) & (h <= 130) & (s >= 70) & (v >= 60) & ~bright
     W = bgr.shape[1]
 
-    # กรอบเขียว = แถวที่มีสีเขียวเข้มกว้างพอ  (ปิดช่องว่างตรงที่ไอคอนปลาบังอยู่)
-    rows = (dark.sum(axis=1) >= 0.35 * W).astype(np.uint8).reshape(-1, 1)
+    # กรอบ = แถวที่มีสีเขียวหรือฟ้ากว้างพอ  (แถบ progress ด้านขวาแคบเกินไปจึงไม่ติด
+    # ปิดช่องว่างตรงที่ไอคอนปลาบังอยู่)
+    rows = (frame.sum(axis=1) >= 0.35 * W).astype(np.uint8).reshape(-1, 1)
     rows = cv2.morphologyEx(rows, cv2.MORPH_CLOSE, np.ones((25, 1), np.uint8))
     run = _longest_run(rows.reshape(-1), 15)
     if run is None:
