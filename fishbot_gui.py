@@ -1,5 +1,5 @@
 """
-Fishing Bot GUI  (อ่านภาพหน้าจอ -> กด Spacebar)
+Fishing Bot GUI  (อ่านภาพหน้าจอ -> กด Spacebar -> คุมแถบมินิเกมให้ครอบปลา)
 ติดตั้ง:  pip install customtkinter mss opencv-python numpy pydirectinput keyboard pillow dxcam
 (dxcam ไม่บังคับ ใช้เมื่อเกม Full Screen แล้วภาพดำ)
 
@@ -35,6 +35,7 @@ else:
 CONFIG_FILE = os.path.join(BASE, "config.json")
 TEMPLATE_FILE = os.path.join(BASE, "bite.png")
 SHOT_FILE = os.path.join(BASE, "capture.png")
+DEBUG_FILE = os.path.join(BASE, "debug_bar.png")
 
 DEFAULTS = {
     "backend": "mss",
@@ -47,6 +48,11 @@ DEFAULTS = {
     "react_max": 0.6,
     "wait_min": 2.0,
     "wait_max": 4.0,
+    # มินิเกม
+    "bar_region": None,      # [x, y, w, h] ของแถบแนวตั้ง (พิกัดบนหน้าจอหลัก)
+    "hold_dir": "up",        # up = กดค้างแล้วกรอบเขียวขึ้น / down = กดค้างแล้วกรอบลง
+    "kd": 0.15,              # ตัวช่วยเบรก (ยิ่งมากยิ่งเบรกเร็ว)
+    "game_timeout": 60,
 }
 
 ACCENT = "#22c1c3"
@@ -57,29 +63,42 @@ pydirectinput.PAUSE = 0.0
 
 # ---------------------------------------------------------------- capture
 class Grabber:
-    """จับภาพหน้าจอ ใช้ mss หรือ dxcam"""
+    """จับภาพหน้าจอ ใช้ mss หรือ dxcam  (คืนภาพ BGR หรือ GRAY)"""
 
     def __init__(self, backend="mss", gray=True):
         self.gray = gray
         self.backend = backend
         if backend == "dxcam" and dxcam is not None:
             self.cam = dxcam.create(output_color="GRAY" if gray else "BGR")
-            self.cam.start(target_fps=30)
+            self.cam.start(target_fps=60)
             self.sct = None
         else:
             self.backend = "mss"
             self.cam = None
             self.sct = mss.mss()
 
-    def grab(self):
+    def grab(self, region=None):
+        """region = (x, y, w, h) ถ้าไม่ใส่จะเอาทั้งจอ"""
         if self.cam is not None:
+            frame = None
             for _ in range(20):
                 frame = self.cam.get_latest_frame()
                 if frame is not None:
-                    return frame
+                    break
                 time.sleep(0.03)
-            return None
-        img = np.array(self.sct.grab(self.sct.monitors[1]))
+            if frame is None:
+                return None
+            if region:
+                x, y, w, h = region
+                frame = frame[y:y + h, x:x + w]
+            return frame
+        mon = self.sct.monitors[1]
+        if region:
+            x, y, w, h = region
+            box = {"left": mon["left"] + x, "top": mon["top"] + y, "width": w, "height": h}
+        else:
+            box = mon
+        img = np.array(self.sct.grab(box))
         code = cv2.COLOR_BGRA2GRAY if self.gray else cv2.COLOR_BGRA2BGR
         return cv2.cvtColor(img, code)
 
@@ -94,11 +113,66 @@ class Grabber:
             pass
 
 
+# ---------------------------------------------------------------- bar detection
+def _longest_run(mask1d, min_len):
+    """หาช่วง True ที่ยาวที่สุดในอาร์เรย์ 1 มิติ คืน (start, end) หรือ None"""
+    m = np.concatenate(([0], mask1d.astype(np.int8), [0]))
+    d = np.diff(m)
+    starts = np.where(d == 1)[0]
+    ends = np.where(d == -1)[0] - 1
+    best = None
+    for s, e in zip(starts, ends):
+        if e - s + 1 >= min_len and (best is None or e - s > best[1] - best[0]):
+            best = (int(s), int(e))
+    return best
+
+
+def detect_bar(bgr):
+    """
+    หาตำแหน่งในแถบมินิเกม (ภาพ BGR ที่ครอปมาเฉพาะแถบ)
+    คืน (box_top, box_bottom, fish_y)  fish_y เป็น None ได้ถ้าไม่เจอปลา
+    คืน None ถ้าไม่เจอกรอบเขียว
+    """
+    if bgr is None or bgr.ndim != 3 or bgr.shape[0] < 20:
+        return None
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    h, s, v = cv2.split(hsv)
+    green = (h >= 40) & (h <= 95) & (s >= 70) & (v >= 40)
+    bright = green & (v >= 165)
+    dark = green & (v < 165)
+    W = bgr.shape[1]
+
+    # กรอบเขียว = แถวที่มีสีเขียวเข้มกว้างพอ  (ปิดช่องว่างตรงที่ไอคอนปลาบังอยู่)
+    rows = (dark.sum(axis=1) >= 0.35 * W).astype(np.uint8).reshape(-1, 1)
+    rows = cv2.morphologyEx(rows, cv2.MORPH_CLOSE, np.ones((25, 1), np.uint8))
+    run = _longest_run(rows.reshape(-1), 15)
+    if run is None:
+        return None
+    top, bot = run
+
+    # ปลา = ก้อนสีเขียวสว่างที่ใหญ่สุด (เปิดภาพเพื่อตัดเส้นขอบกรอบบางๆ ทิ้ง)
+    b = bright.astype(np.uint8) * 255
+    b = cv2.morphologyEx(b, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, _, stats, cents = cv2.connectedComponentsWithStats(b)
+    fish = None
+    best_area = 12
+    for i in range(1, n):
+        area = stats[i, cv2.CC_STAT_AREA]
+        if area >= best_area:
+            best_area = area
+            fish = float(cents[i][1])
+    return top, bot, fish
+
+
 # ---------------------------------------------------------------- crop window
 class CropWindow(ctk.CTkToplevel):
-    def __init__(self, master, image_path, on_saved):
+    """mode = 'template' -> บันทึก bite.png ,  mode = 'bar' -> บันทึกพิกัดแถบมินิเกม"""
+
+    def __init__(self, master, image_path, on_saved, mode="template"):
         super().__init__(master)
-        self.title("ครอปภาพต้นแบบ – ลากเมาส์คลุมเฉพาะข้อความ/ไอคอน")
+        self.mode = mode
+        self.title("ครอปภาพต้นแบบ – ลากเมาส์คลุมเฉพาะข้อความ/ไอคอน" if mode == "template"
+                   else "ลากคลุมเฉพาะ 'แถบแนวตั้ง' ของมินิเกม (กรอบเขียว + ปลา)")
         self.configure(fg_color="#11141a")
         self.on_saved = on_saved
         self.src = Image.open(image_path).convert("RGB")
@@ -122,8 +196,8 @@ class CropWindow(ctk.CTkToplevel):
         bar.pack(pady=(0, 12))
         self.info = ctk.CTkLabel(bar, text="ลากเมาส์เลือกพื้นที่")
         self.info.pack(side="left", padx=10)
-        ctk.CTkButton(bar, text="บันทึกเป็น bite.png", fg_color=ACCENT,
-                      text_color="#06262a", hover_color="#1aa0a2",
+        ctk.CTkButton(bar, text="บันทึกเป็น bite.png" if mode == "template" else "บันทึกแถบมินิเกม",
+                      fg_color=ACCENT, text_color="#06262a", hover_color="#1aa0a2",
                       command=self.save).pack(side="left", padx=6)
         ctk.CTkButton(bar, text="ยกเลิก", fg_color="#3a3f4b", hover_color="#4a5060",
                       command=self.destroy).pack(side="left", padx=6)
@@ -153,9 +227,12 @@ class CropWindow(ctk.CTkToplevel):
             self.info.configure(text="ยังไม่ได้เลือกพื้นที่")
             return
         s = self.scale
-        crop = self.src.crop(tuple(int(v / s) for v in self.box))
-        crop.save(TEMPLATE_FILE)
-        self.on_saved()
+        x1, y1, x2, y2 = (int(v / s) for v in self.box)
+        if self.mode == "template":
+            self.src.crop((x1, y1, x2, y2)).save(TEMPLATE_FILE)
+            self.on_saved()
+        else:
+            self.on_saved([x1, y1, x2 - x1, y2 - y1])
         self.destroy()
 
 
@@ -166,8 +243,8 @@ class App(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         self.title("Fishing Bot")
-        self.geometry("760x640")
-        self.minsize(720, 600)
+        self.geometry("760x780")
+        self.minsize(720, 740)
         self.configure(fg_color="#11141a")
 
         self.cfg = dict(DEFAULTS)
@@ -181,6 +258,7 @@ class App(ctk.CTk):
 
         self.build_ui()
         self.refresh_template_status()
+        self.refresh_bar_status()
         self.after(500, self.tick)
 
         keyboard.add_hotkey("f9", lambda: self.after(0, self.toggle))
@@ -225,7 +303,6 @@ class App(ctk.CTk):
         body.pack(fill="both", expand=True, padx=20, pady=10)
         body.grid_columnconfigure(0, weight=1)
         body.grid_columnconfigure(1, weight=1)
-        body.grid_rowconfigure(1, weight=1)
 
         # settings: keys
         c1 = self.card(body, "ปุ่มควบคุม")
@@ -276,6 +353,39 @@ class App(ctk.CTk):
                       hover_color="#3a4150", command=self.open_crop).pack(side="left", padx=8)
         ctk.CTkLabel(btns, text="ในเกมให้รอข้อความขึ้น แล้วกด F8 จากนั้นมาครอปทีหลัง",
                      text_color="#8a93a5").pack(side="left", padx=6)
+
+        # minigame
+        c4 = self.card(body, "มินิเกมดึงปลา (คุมกรอบเขียวให้ครอบปลา)")
+        c4.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(0, 8))
+        r1 = ctk.CTkFrame(c4, fg_color="transparent")
+        r1.pack(fill="x", padx=16, pady=(0, 4))
+        self.bar_status = ctk.CTkLabel(r1, text="", anchor="w")
+        self.bar_status.pack(side="left")
+        r2 = ctk.CTkFrame(c4, fg_color="transparent")
+        r2.pack(fill="x", padx=16, pady=(0, 4))
+        ctk.CTkButton(r2, text="🎯 ครอปแถบมินิเกม", width=150, fg_color="#2a2f3a",
+                      hover_color="#3a4150", command=self.open_bar_crop).pack(side="left")
+        ctk.CTkButton(r2, text="🧪 ทดสอบตรวจจับ", width=150, fg_color="#2a2f3a",
+                      hover_color="#3a4150", command=self.test_bar).pack(side="left", padx=8)
+        ctk.CTkLabel(r2, text="แคป (F8) ตอนแถบขึ้น → ครอปแถบ → ทดสอบ",
+                     text_color="#8a93a5").pack(side="left", padx=6)
+        r3 = ctk.CTkFrame(c4, fg_color="transparent")
+        r3.pack(fill="x", padx=16, pady=(2, 12))
+        ctk.CTkLabel(r3, text="กดค้างแล้วกรอบเขียว").pack(side="left")
+        self.hold_dir = ctk.CTkSegmentedButton(r3, values=["ขึ้น", "ลง"], width=120,
+                                               selected_color=ACCENT,
+                                               selected_hover_color="#1aa0a2",
+                                               unselected_color="#2a2f3a")
+        self.hold_dir.set("ขึ้น" if self.cfg["hold_dir"] == "up" else "ลง")
+        self.hold_dir.pack(side="left", padx=8)
+        ctk.CTkLabel(r3, text="ตัวเบรก").pack(side="left", padx=(12, 4))
+        self.kd = ctk.CTkEntry(r3, width=60, justify="center")
+        self.kd.insert(0, str(self.cfg["kd"]))
+        self.kd.pack(side="left")
+        ctk.CTkLabel(r3, text="จบมินิเกมสูงสุด (วิ)").pack(side="left", padx=(12, 4))
+        self.game_timeout = ctk.CTkEntry(r3, width=60, justify="center")
+        self.game_timeout.insert(0, str(self.cfg["game_timeout"]))
+        self.game_timeout.pack(side="left")
 
         # log
         self.logbox = ctk.CTkTextbox(self, height=110, fg_color=BG_CARD, corner_radius=14,
@@ -331,6 +441,10 @@ class App(ctk.CTk):
         except Exception:
             pass
 
+    def save_config(self):
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(self.cfg, f, indent=2)
+
     def read_settings(self):
         """อ่านค่าจาก UI แล้วเซฟ คืน False ถ้าค่าผิด"""
         try:
@@ -345,6 +459,10 @@ class App(ctk.CTk):
                 "react_max": float(self.react[1].get()),
                 "wait_min": float(self.wait[0].get()),
                 "wait_max": float(self.wait[1].get()),
+                "bar_region": self.cfg.get("bar_region"),
+                "hold_dir": "up" if self.hold_dir.get() == "ขึ้น" else "down",
+                "kd": float(self.kd.get()),
+                "game_timeout": float(self.game_timeout.get()),
             }
         except ValueError:
             self.log("⚠ ค่าตัวเลขในช่องตั้งค่าไม่ถูกต้อง")
@@ -353,8 +471,7 @@ class App(ctk.CTk):
             self.log("⚠ ค่าต่ำสุดต้องไม่มากกว่าค่าสูงสุด")
             return False
         self.cfg = cfg
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
+        self.save_config()
         return True
 
     def refresh_template_status(self):
@@ -369,6 +486,14 @@ class App(ctk.CTk):
         else:
             self.tpl_status.configure(text="❌ ยังไม่มี bite.png", text_color="#f87171")
             self.tpl_preview.configure(image=None)
+
+    def refresh_bar_status(self):
+        r = self.cfg.get("bar_region")
+        if r:
+            self.bar_status.configure(text=f"✅ ตั้งค่าแถบแล้ว  x={r[0]} y={r[1]} {r[2]}x{r[3]}",
+                                      text_color="#4ade80")
+        else:
+            self.bar_status.configure(text="❌ ยังไม่ได้ครอปแถบมินิเกม", text_color="#f87171")
 
     # ---------------- screenshot / crop
     def take_shot(self):
@@ -402,6 +527,41 @@ class App(ctk.CTk):
         self.refresh_template_status()
         self.log("✂️ บันทึก bite.png แล้ว")
 
+    def open_bar_crop(self):
+        if not os.path.exists(SHOT_FILE):
+            self.log("ยังไม่มี capture.png  กด F8 ในเกมตอนแถบมินิเกมขึ้นก่อน")
+            return
+        CropWindow(self, SHOT_FILE, self.after_bar_crop, mode="bar")
+
+    def after_bar_crop(self, region):
+        self.cfg["bar_region"] = region
+        self.save_config()
+        self.refresh_bar_status()
+        self.log(f"🎯 บันทึกแถบมินิเกมแล้ว {region}")
+
+    def test_bar(self):
+        """ทดสอบตรวจจับกรอบเขียว/ปลา จาก capture.png ที่แคปไว้"""
+        r = self.cfg.get("bar_region")
+        if not r or not os.path.exists(SHOT_FILE):
+            self.log("ต้องมี capture.png และครอปแถบมินิเกมก่อน")
+            return
+        img = cv2.imread(SHOT_FILE)
+        x, y, w, h = r
+        crop = img[y:y + h, x:x + w]
+        d = detect_bar(crop)
+        vis = crop.copy()
+        if d is None:
+            self.log("🧪 ไม่เจอกรอบเขียวในภาพ (ครอปให้ชิดแถบมากขึ้น หรือแคปตอนแถบขึ้นอยู่)")
+        else:
+            top, bot, fish = d
+            cv2.rectangle(vis, (0, top), (w - 1, bot), (0, 0, 255), 1)
+            if fish is not None:
+                cv2.line(vis, (0, int(fish)), (w - 1, int(fish)), (255, 0, 255), 1)
+            fs = f"{fish:.0f}" if fish is not None else "ไม่เจอ"
+            self.log(f"🧪 กรอบ {top}-{bot}  ปลา y={fs}  → ดูรูป debug_bar.png")
+        vis = cv2.resize(vis, None, fx=3, fy=3, interpolation=cv2.INTER_NEAREST)
+        cv2.imwrite(DEBUG_FILE, vis)
+
     # ---------------- control
     def toggle(self):
         self.stop() if self.running else self.start()
@@ -413,6 +573,9 @@ class App(ctk.CTk):
             self.log("⚠ ยังไม่มี bite.png  ทำขั้นแคปและครอปก่อน")
             return
         if not self.read_settings():
+            return
+        if not self.cfg.get("bar_region"):
+            self.log("⚠ ยังไม่ได้ครอปแถบมินิเกม  ทำขั้นแคปและครอปแถบก่อน")
             return
         self.stop_event.clear()
         self.running = True
@@ -438,6 +601,86 @@ class App(ctk.CTk):
         """sleep ที่ถูกขัดจังหวะได้ทันทีเมื่อกดหยุด"""
         return not self.stop_event.wait(secs)
 
+    # ---------------- minigame
+    def play_minigame(self, grab, cfg):
+        """คุมแถบมินิเกม: กดค้าง/ปล่อย Spacebar ให้กรอบเขียวครอบปลา  คืน True ถ้าเล่นจนจบ"""
+        region = cfg["bar_region"]
+        key = cfg["reel_key"]
+        up = cfg["hold_dir"] == "up"
+        kd = cfg["kd"]
+        held = False
+        seen = False
+        lost_since = None
+        prev_err = None
+        prev_t = None
+        last_fish = None
+        t0 = time.time()
+        last_log = 0
+
+        def set_hold(want):
+            nonlocal held
+            if want and not held:
+                pydirectinput.keyDown(key)
+                held = True
+            elif not want and held:
+                pydirectinput.keyUp(key)
+                held = False
+
+        try:
+            while not self.stop_event.is_set():
+                now = time.time()
+                if now - t0 > cfg["game_timeout"]:
+                    self.log("⏱ มินิเกมนานเกินกำหนด")
+                    return seen
+                frame = grab.grab(region)
+                d = detect_bar(frame)
+                if d is None:
+                    set_hold(False)
+                    prev_err = None
+                    if not seen:
+                        if now - t0 > 5:
+                            self.log("⚠ ไม่เจอแถบมินิเกม (เช็กการครอปแถบ/กดทดสอบตรวจจับ)")
+                            return False
+                    else:
+                        lost_since = lost_since or now
+                        if now - lost_since > 1.2:
+                            return True
+                    time.sleep(0.01)
+                    continue
+
+                if not seen:
+                    self.log("🎮 เริ่มมินิเกม")
+                seen = True
+                lost_since = None
+                top, bot, fish = d
+                if fish is None:
+                    fish = last_fish
+                if fish is None:
+                    time.sleep(0.01)
+                    continue
+                last_fish = fish
+
+                center = (top + bot) / 2.0
+                err = center - fish          # บวก = กรอบอยู่ต่ำกว่าปลา
+                derr = 0.0
+                if prev_err is not None and now > prev_t:
+                    derr = (err - prev_err) / (now - prev_t)
+                prev_err, prev_t = err, now
+                u = err + kd * derr
+                want = (u > 0) if up else (u < 0)
+                set_hold(want)
+
+                if now - last_log > 2:
+                    last_log = now
+                    self.log(f"   กรอบ {top}-{bot}  ปลา {fish:.0f}  {'กด' if held else 'ปล่อย'}")
+                time.sleep(0.005)
+        finally:
+            try:
+                pydirectinput.keyUp(key)
+            except Exception:
+                pass
+        return seen
+
     # ---------------- bot thread
     def worker(self):
         cfg = self.cfg
@@ -447,7 +690,7 @@ class App(ctk.CTk):
             self.after(0, self.stop)
             return
         try:
-            grab = Grabber(cfg["backend"], gray=True)
+            grab = Grabber(cfg["backend"], gray=False)
         except Exception as ex:
             self.log(f"⚠ เปิดตัวจับภาพไม่ได้: {ex}")
             self.after(0, self.stop)
@@ -468,12 +711,13 @@ class App(ctk.CTk):
                 hit = False
                 while time.time() - t0 < cfg["timeout"] and not self.stop_event.is_set():
                     frame = grab.grab()
-                    if frame is not None and frame.shape[0] >= tpl.shape[0] \
-                            and frame.shape[1] >= tpl.shape[1]:
-                        res = cv2.matchTemplate(frame, tpl, cv2.TM_CCOEFF_NORMED)
-                        if res.max() >= cfg["threshold"]:
-                            hit = True
-                            break
+                    if frame is not None:
+                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+                        if gray.shape[0] >= tpl.shape[0] and gray.shape[1] >= tpl.shape[1]:
+                            res = cv2.matchTemplate(gray, tpl, cv2.TM_CCOEFF_NORMED)
+                            if res.max() >= cfg["threshold"]:
+                                hit = True
+                                break
                     time.sleep(0.05)
 
                 if self.stop_event.is_set():
@@ -482,8 +726,10 @@ class App(ctk.CTk):
                     if not self.sleep(random.uniform(cfg["react_min"], cfg["react_max"])):
                         break
                     pydirectinput.press(cfg["reel_key"])
-                    self.catches += 1
-                    self.log(f"✅ ปลากินเบ็ด  กด {cfg['reel_key']}  (รวม {self.catches})")
+                    self.log(f"✅ ปลากินเบ็ด  กด {cfg['reel_key']}")
+                    if self.play_minigame(grab, cfg):
+                        self.catches += 1
+                        self.log(f"🐟 จบมินิเกม  (รวม {self.catches})")
                 else:
                     self.timeouts += 1
                     self.log("⏱ หมดเวลา ไม่เจอข้อความ")
@@ -493,6 +739,10 @@ class App(ctk.CTk):
             self.log(f"⚠ ผิดพลาด: {ex}")
             self.after(0, self.stop)
         finally:
+            try:
+                pydirectinput.keyUp(cfg["reel_key"])
+            except Exception:
+                pass
             grab.close()
 
     # ---------------- periodic ui update
